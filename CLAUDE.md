@@ -17,7 +17,7 @@ It runs on **ESP32 hardware only**. There is no mock mode on the board: it impor
 |---|---|
 | `boot.py` | Starts the Wi-Fi connect early (reads `wifi.txt`) so the radio reserves its memory before the app loads |
 | `main.py` | Imports `app`, or `upgrader` while `upgrade.lock` exists |
-| `app.mpy` | `app.py` precompiled by `build.sh` (`mpy-cross` 1.29), which saves the RAM of compiling ~1700 lines on the device |
+| `app.mpy` | `app.py` precompiled by `build.sh` (`mpy-cross` 1.29, `-O3`: no line numbers in the bytecode, about 2 KB less), which saves the RAM of compiling ~1700 lines on the device |
 | `upgrader.mpy` | `upgrader.py` precompiled the same way: the over-the-air upgrade, run in its own boot (see below) |
 | `config.json`, `config-backup.json`, `status.json`, `wifi.txt`, `scripts/` | Device state, all gitignored here |
 | `upgrade.lock`, `upgrade-result.json`, `*.backup` | Left by `/upgrade` (see below) |
@@ -104,7 +104,9 @@ An unknown route and an unknown pin/sensor both answer with an **empty body** (4
 Grouped exactly as `pi-gpio-api` stores it: `gpios`, `notifications`, `bridges`, `settings`,
 `sensors`, with `name` and `api_key` at the top level. `/config/read` adds a live `agent` block that
 is **never stored**; `_READONLY_KEYS` drops it if a client sends it back. Within it, what can't change
-while the agent runs is read once (`os`, `serial`, `mac`, and the SSID once per connection), and
+while the agent runs is read once (`os`, `serial`, `mac`, and the SSID once per connection; `ram` and
+`flash` (0.9.70+) are module constants: `_RAM` the chip's RAM by model, including the C5 and C6,
+`_FLASH` from `esp.flash_size()`), and
 `config_updated` is set by `_config_stamp()` whenever the agent writes `config.json` instead of a stat
 per read; `ip`, `signal`, `cpu_temperature` and `uptime` stay live (`TestAgentBlockCache`). Root aliases
 (`webhook_url`, `matter`, `log_days`, ...) fold into their groups via `_ROOT_ALIASES` and
@@ -116,8 +118,9 @@ per read; `ip`, `signal`, `cpu_temperature` and `uptime` stay live (`TestAgentBl
 ## MicroPython constraints that shaped the code
 
 - **The clock.** NTP is tried at boot, then by `_retry_ntp()` every `_NTP_RETRY_MS` (2 min) from the main loop while the clock reads before 2023: one lost answer on a weak link used to leave the clock at 2000 until the next reboot, with every log line stamped 2000-01-01 and `config_updated` empty (`api-tester` test 67 then skips). On success the clock jumps, so `_BOOT_TIME` moves by the same amount and `uptime` stays right; it logs `[BOOT] Clock set over NTP`. `TestNtpRetry` covers it.
+- **Output with no `init` (boot level).** `_init_pin()` sets it to **logical** 0 (`p.value(1 if reversed_flag else 0)`), as the Pi does: a raw 0 turned a reversed (active-low) relay on at boot. A plain `/restart` (an in-process `_reload()`) starts the pins as a boot does, as a Pi's restart does: no `init` is logical 0, `init: "last"` is the saved level. A pin that stays an output keeps its level on a reconfig and on `/config/load` (`_reload(keep=True)`): `_output_level()` reads it from the old pin (under its old config) before the pin is set up again, and `_init_pin()` takes it as `kept` (an `init` still wins), so it holds even when `status.json` has no level for the pin. A kept level is also the pin script's starting point, so keeping it runs no script. Tests: `test_a_reversed_output_with_no_init_starts_off`, `test_a_reconfigured_output_keeps_its_level`, `test_a_config_load_keeps_each_output_level`, `test_a_pin_that_becomes_an_output_starts_at_0`.
 - **Single-threaded.** One accept loop serves one connection at a time. Nothing may sleep: pulse
-  reverts are a `_pending_reverts` list polled from the loop, webhook retries a queue with due-times.
+  reverts are a `_pending_reverts` list polled from the loop (a write while a pulse is pending keeps that pulse's restore level, as `pi-gpio-api` does), webhook retries a queue with due-times.
 - **Heap fragmentation.** `WebhookSender` caches **https** sockets and reuses them, and sends plain
   http over throwaway sockets so a cheap send cannot evict the expensive TLS connection.
 - **A webhook never holds the server long.** The server and the webhooks share one thread, and a
@@ -125,7 +128,7 @@ per read; `ip`, `signal`, `cpu_temperature` and `uptime` stay live (`TestAgentBl
   looked up once (`WebhookSender._addrs`; `getaddrinfo` has no timeout) and again only after a failed
   connect, connect and TLS reads time out after 3 s, and only a *reused* kept-alive socket gets an
   immediate second try (the server may have closed it while idle, which fails fast). A fresh
-  connection that fails is left to the retry queue (`_WEBHOOK_RETRY_MS`, 30 s later).
+  connection that fails is left to the retry queue (`_WEBHOOK_RETRY_MS`, 20 s later).
   `TestWebhookSender` covers it.
 - **Every reset the agent makes leaves a note.** `_reset(reason, soft=False)` writes
   `last-reset.txt` (time and reason) before resetting: the Wi-Fi connect failure, `WifiWatchdog`,
@@ -163,7 +166,7 @@ per read; `ip`, `signal`, `cpu_temperature` and `uptime` stay live (`TestAgentBl
   `Content-Length`) is refused the same way rather than decoded, since otherwise its unread body
   would reach `/config/load` as `{}`, a full config reset. Same as `pico-gpio-api`; the Pi (`413`, chunked
   decoded) differs on purpose, and `api-tester` accepts both.
-- **No `sh`.** Sensor scripts are `.py` files exec'd in-process with args going to `read(*args)`.
+- **No `sh`.** Sensor scripts are `.py` files exec'd in-process with args going to `read(*args)`. `_exec_script()` runs every script (sensor, `/script/run`, pin script) with `scripts/` as the working folder (0.9.70+), so a relative path in a script is relative to `scripts/`, and goes back to the previous folder in a `finally`: the agent's own files (`config.json`, ...) are relative paths. While a script runs, `import` finds `scripts/` modules first.
   `gc.collect()` runs right before each sensor read and script run: a script's own allocation
   (`'x' * 5000` in api-tester test 63) failed on a classic without it.
 - **`gc.threshold(_GC_THRESHOLD)`** (16 KB), set at the start of `main()`: MicroPython collects
@@ -176,14 +179,16 @@ per read; `ip`, `signal`, `cpu_temperature` and `uptime` stay live (`TestAgentBl
   no leading `-` and `_SCRIPT_NAME_MAX` (32) in `_script_path()`; a subfolder is `400`. A run execs the
   file in-process like a sensor: `output` is `read(*args)` or `result` as text (JSON for a
   non-string), `exit_code` `1` with `"<Error>: <message>"` when it raises (`SystemExit` included).
-  No timeout, unlike the Pi's `504`. Writes go through a hidden `.<name>.tmp` and `os.rename`, and
+  A time limit of `settings.script_timeout` seconds (0.9.70+: default 20, clamped to 0-600 on load and update, 0 = no limit): MicroPython can't stop a running script, so `_exec_script()` starts a one-shot `machine.Timer` (1; the LED uses 0) whose callback saves the pending config and status (`_flush_all()`), writes `{"script", "date"}` (`_today()`: `YYYY-MM-DD`, `""` while the clock is unset) to `script-timeout.json` at the root and calls `machine.reset()`; the request gets no answer. At boot, `_timed_out_today()` reads the note (deleting one from another day) and logs it, and while `_initialize_pins()` runs in `__init__`, `_script_event()` skips (and logs) pin-script runs of that file (`_boot_skip`); edges, writes, runs and sensor reads still run it. Raising from a timer callback was tried on real boards: MicroPython 1.29 prints and swallows it, scheduled or not. Writes go through a hidden `.<name>.tmp` and `os.rename`, and
   create `scripts/` when it's missing. `write_script()` answers `403` while `api_key` is the default
   and while `scripts/write.lock` exists. A write may create `write.lock` (nothing else ever does,
   install included), and from then on every write, the lock's own included, is refused, so
   `/script/write` can't lift it; USB can (`./install.sh --unlock`), and so can a script run through
   `/script/run`, since runs still work while locked (api-tester test 59 unlocks that way). `write.lock` in any case is never run. The `test_script_*`
   tests cover it.
-- **Pin scripts (`script` on a pin)**: the same field, syntax and rules as `pi-gpio-api` (`_split_pin_script()`, `_pin_script_error()`, `_canonical_pin_script()`: `[on:|off:]<file> [args]`, stored canonical, `on:`/`off:` send no value, no prefix sends `1` or `0` last). The agent is single-threaded, so nothing runs in the IRQ or in a thread: `_on_watch_trigger()` (scheduled by the IRQ; the IRQ is armed when the pin is watched **or** has a script) and `write_pin()`, the revert and `_init_pin()` call `_script_event()`, which queues `(gpio, file, args)` on `_script_queue` (`_SCRIPT_QUEUE_MAX` 8, the oldest dropped and logged) when the value really changed, and `process_scripts()` runs one queued script per main-loop pass through `run_script()`. An edge dropped by the debounce is read again after the window (`_script_recheck`). A script runs in-process with no timeout and blocks the agent until it ends, so pin scripts must be short. Boot rules as on the Pi (`init: "last"` starts from `status.json`, other outputs from 0, an input from its `init`). Tests: `test_pin_script_*` and `TestPinScripts`.
+- **Webhook value (0.9.70+)**: `_trigger_webhook()` reads the pin's value when it queues the event (`_webhook_value`), and `process_webhooks()` sends that `value` (and `level`), retries included. A new event for a pin drops its pending retries, and a failed event is not retried when a newer one for its pin waits for the same target. An edge dropped by the 200 ms debounce on a watched pin is read again in `process_scripts()` (`_script_recheck`), and sends one more event when the pin now differs from `_webhook_value`. `TestWebhookValue` covers it.
+- **Pin scripts (`script` on a pin)**: the same field, syntax and rules as `pi-gpio-api` (`_split_pin_script()`, `_pin_script_error()`, `_canonical_pin_script()`: `[on:|off:]<file> [args]`, stored canonical, `on:`/`off:` send no value, no prefix sends `1` or `0` last). The agent is single-threaded, so nothing runs in the IRQ or in a thread: `_on_watch_trigger()` (scheduled by the IRQ; the IRQ is armed when the pin is watched **or** has a script) and `write_pin()`, the revert and `_init_pin()` call `_script_event()`, which queues `(gpio, file, args)` on `_script_queue` (`_SCRIPT_QUEUE_MAX` 8, the oldest dropped and logged) when the value really changed, and `process_scripts()` runs one queued script per main-loop pass through `run_script()`. An edge dropped by the debounce is read again after the window (`_script_recheck`). A script runs in-process and blocks the agent until it ends (or `script_timeout` resets the board), so pin scripts must be short. Boot rules as on the Pi (`init: "last"` starts from `status.json`, other outputs from 0, an input from its `init`). Tests: `test_pin_script_*` and `TestPinScripts`.
+- **Schedule (0.9.71+, `scripts/schedule.txt`)**: the same file and rules as `pi-gpio-api` (`_parse_schedule()`, `_schedule_when()`, `_schedule_tz()`, `_schedule_next()`; UTC without a `tz` line), parsed with string methods (no `re`). `load_schedule()` runs at the end of `__init__` and after a `/script/write` or remove of `schedule.txt` (`write_script()` answers `400` with the first `line N: reason` and saves nothing). `process_schedule()` in the main loop runs the first due job per pass through `_run_job()` (another due job runs on the next pass): on the clock once `localtime()` is past 2022, else every N by `time()`, which counts from start until NTP sets the clock. A job is lined up again once the clock is set and when the clock goes back; a time-of-day job is logged as waiting for the clock at load. `_EPOCH` turns the port's `time()` into seconds from 1970 for the alignment. A script that `script_timeout` reset the board for today (`script-timeout.json`, kept as `_sched_skip`) is skipped until the date changes. Tests: `TestSchedule`; the `utime` mock has `gmtime`.
 - **https webhooks: S3 and C6 only** (`HTTPS_WEBHOOK_OK`, `_HTTPS_CHIP`). The C6 was measured
   with the agent loaded: largest free block about 184 KB, 5 of 5 https requests worked. A TLS handshake needs roughly 35 KB
   of contiguous system RAM; a classic ESP32 has about 24 KB free after boot (largest block ~19 KB),

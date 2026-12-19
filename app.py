@@ -27,7 +27,7 @@ except ImportError:
 _FALLBACK_SSID    = const("MyNetwork")
 _FALLBACK_PASSWORD = const("MyPassword")
 _DEFAULT_API_KEY  = const("your-secret-key")
-VERSION           = "0.9.50"  # API version
+VERSION           = "0.9.71"  # API version
 _DEFAULT_LOG_DAYS = const(7)
 _PORT             = const(8314)
 _WIFI_DEAD_SECS   = const(40)      # dead-man switch: reset if WiFi stays lost this long
@@ -40,8 +40,8 @@ _HEAP_CHECK_SECS  = const(5)       # how often the main loop looks
 _HEAP_BOOT_GRACE_SECS = const(180) # ...and never in the first 3 minutes after boot: a C3 idles near 6 KB then
 _WEBHOOK_MIN_MS   = const(200)     # watch debounce
 _WEBHOOK_IDLE_MS  = const(90000)   # socket idle timeout
-_WEBHOOK_RETRIES  = const(2)       # extra attempts
-_WEBHOOK_RETRY_MS = const(30000)   # retry delay
+_WEBHOOK_RETRIES  = const(3)       # extra attempts
+_WEBHOOK_RETRY_MS = const(20000)   # retry delay
 # Files on flash: the config, its last good copy (read when config.json fails to
 # parse) and each pin's last logical level (restored at boot for init "last").
 _CONFIG_FILE      = const("config.json")
@@ -56,6 +56,7 @@ UPGRADE_FILES     = (("app.mpy", "mpy", 2000),
                      ("main.py", "py", 20))
 _UPGRADE_LOCK     = const("upgrade.lock")
 _UPGRADE_RESULT   = const("upgrade-result.json")
+_TIMEOUT_NOTE     = const("script-timeout.json")  # the script whose time limit reset the board, and the date
 # Collect garbage after this many bytes are allocated, not only when an allocation fails: on
 # an ESP32 the heap grows into the system RAM the network stack needs when it runs out.
 _GC_THRESHOLD     = const(16384)
@@ -77,6 +78,14 @@ PLATFORM = _MACHINE or "ESP32"
 
 # Pin tables per chip. Protect flash, REPL and PSRAM.
 _CHIP = PLATFORM.lower()
+# The chip's RAM as on its spec sheet, and its flash size read once at boot, for the agent block.
+_RAM = ("512KB" if "s3" in _CHIP or "c6" in _CHIP else "400KB" if "c3" in _CHIP else
+        "384KB" if "c5" in _CHIP else "320KB" if "s2" in _CHIP else "520KB")
+try:
+	import esp
+	_FLASH = "%dMB" % (esp.flash_size() // 1048576)
+except Exception:
+	_FLASH = ""
 if "s3" in _CHIP:
 	# 19/20 native USB, 26-32 SPI flash/PSRAM, 33-37 octal flash/PSRAM.
 	# UART0 (43/44) stays usable: taking it detaches a UART REPL until reset.
@@ -172,6 +181,7 @@ _ROOT_ALIASES = {
 	"webhook_key":  ("notifications", "webhook_key"),
 	"logs_enabled": ("settings", "logs_enabled"),
 	"log_days":     ("settings", "log_days"),
+	"script_timeout": ("settings", "script_timeout"),
 	"matter":       ("bridges", "matter"),
 	"matter_key":   ("bridges", "matter_key"),
 	"homekit":      ("bridges", "homekit"),
@@ -262,6 +272,39 @@ def _is_script_name(s):
 		return False
 	return all(_is_alnum(c) or c in "._-" for c in s)
 
+# "YYYY-MM-DD", or "" while the clock is not set (before 2023).
+def _today():
+	t = utime.localtime()
+	return "%04d-%02d-%02d" % t[:3] if t[0] >= 2023 else ""
+
+# Runs a script's source with scripts/ as the working folder, and always goes back: the agent's own
+# files (config.json, ...) are relative paths. Returns its read(*args), else its `result`, else None.
+# MicroPython can't stop a running script, so past script_timeout (0: no limit) a timer saves the
+# agent's pending writes, notes the script's name and the date in _TIMEOUT_NOTE and resets the board.
+def _exec_script(src, args, name, mgr):
+	cwd = os.getcwd()
+	secs = mgr.config["settings"]["script_timeout"]
+	t = None
+	if secs:
+		note = '{"script": "%s", "date": "%s"}' % (name, _today())
+		def fire(_):
+			os.chdir(cwd)
+			mgr._flush_all()
+			with open(_TIMEOUT_NOTE, "w") as f:
+				f.write(note)
+			machine.reset()
+		t = machine.Timer(1)
+		t.init(mode=machine.Timer.ONE_SHOT, period=secs * 1000, callback=fire)
+	os.chdir(_SCRIPTS_DIR)
+	try:
+		ns = {"args": args}
+		exec(src, ns)
+		return ns["read"](*args) if callable(ns.get("read")) else ns.get("result")
+	finally:
+		if t:
+			t.deinit()
+		os.chdir(cwd)
+
 # Returns (error, path, args): an error message, or the script's path in scripts/
 # and its arguments.
 def _sensor_script_parts(script):
@@ -323,6 +366,91 @@ class ScriptError(Exception):
 	def __init__(self, status, message):
 		super().__init__(message)
 		self.status = status
+
+
+# Schedule: scripts/schedule.txt runs scripts on a timer, one job per line, "<when> <file> [args]":
+# when is a number with s, m, h or d (no unit: minutes; at least 10 s) or a time of day HH:MM. An
+# optional "tz +02:00" line sets the time zone (UTC without it); blank lines and # comments are
+# skipped. Read at start and after a /script/write of the file, which refuses a bad one (400); at
+# start a bad line is skipped and logged. Once NTP has set the clock a repeating job runs on the
+# clock, at whole multiples of its interval from midnight (a day or more: from 1 Jan 1970), until
+# then every N from start; a time-of-day job waits for the clock. Missed runs are not made up.
+_SCHEDULE_FILE = const("schedule.txt")
+_SCHEDULE_MAX  = const(20)
+_UNITS = {"": 60, "s": 1, "m": 60, "h": 3600, "d": 86400}
+_EPOCH = 0 if utime.gmtime(0)[0] == 1970 else 946684800   # seconds from 1970 to this port's epoch
+
+def _schedule_when(w):
+	if ":" in w:
+		p = w.split(":")
+		if len(p) == 2 and 0 < len(p[0]) <= 2 and len(p[1]) == 2 and p[0].isdigit() and p[1].isdigit() \
+				and int(p[0]) < 24 and int(p[1]) < 60:
+			return ("at", int(p[0]) * 3600 + int(p[1]) * 60), None
+		return None, w + " is not a time of day"
+	w = w.lower()
+	unit = w[-1] if w and w[-1] in "smhd" else ""
+	num = w[:-1] if unit else w
+	if not (0 < len(num) <= 6 and num.isdigit()):
+		return None, w + " is not a number with s, m, h or d, or HH:MM"
+	secs = int(num) * _UNITS[unit]
+	if secs < 10:
+		return None, "the shortest interval is 10s"
+	return ("every", secs), None
+
+def _schedule_tz(w):
+	r = w[1:].replace(":", "", 1) if w[:1] in ("+", "-") else ""
+	h, m = (r, "0") if len(r) <= 2 else (r[:-2], r[-2:])
+	if not (r.isdigit() and 0 < len(h) <= 2 and int(h) <= 14 and int(m) <= 59):
+		return None
+	return (1 if w[0] == "+" else -1) * (int(h) * 3600 + int(m) * 60)
+
+# (jobs, tz, errors): each job (when, file, args), tz in seconds or None, each error "line N: reason".
+def _parse_schedule(text):
+	jobs, tz, errors = [], None, []
+	for n, line in enumerate((text or "").split("\n")):
+		words = line.split("#", 1)[0].split()
+		if not words:
+			continue
+		err = None
+		if words[0].lower() == "tz":
+			t = _schedule_tz(words[1]) if len(words) == 2 else None
+			if t is None:
+				err = "tz must be like +02:00"
+			elif tz is not None:
+				err = "a second tz line"
+			else:
+				tz = t
+		elif len(jobs) >= _SCHEDULE_MAX:
+			err = f"over {_SCHEDULE_MAX} jobs"
+		elif len(words) < 2:
+			err = "a script name is missing"
+		else:
+			when, err = _schedule_when(words[0])
+			if not err:
+				if not _is_script_name(words[1]) or words[1][0] == "-" or len(words[1]) > _SCRIPT_NAME_MAX:
+					err = words[1] + " is not a script name"
+				elif not all(_is_alnum(a) for a in words[2:]):
+					err = "script args must be letters and digits only"
+				else:
+					jobs.append((when, words[1], words[2:]))
+		if err:
+			errors.append(f"line {n + 1}: {err}")
+	return jobs, tz, errors
+
+# The next run after `now` (seconds from 1970) on the clock, in time zone `tz`.
+def _schedule_next(when, now, tz):
+	kind, secs = when
+	local = now + tz
+	day = local - local % 86400
+	if kind == "at":
+		due = day + secs
+		if due <= local:
+			due += 86400
+	elif secs >= 86400:
+		due = local - local % secs + secs
+	else:
+		due = min(day + ((local - day) // secs + 1) * secs, day + 86400)
+	return due - tz
 
 def _stat(path):
 	try:
@@ -596,6 +724,7 @@ class GPIOManager:
 		self.pin_configs = {}
 		self.watches     = {}
 		self._webhook_queue   = []
+		self._webhook_value   = {}   # gpio -> the value of its last queued event
 		self._webhook_sender  = WebhookSender()
 		self._pending_reverts = []
 		self._last_watch_ms   = {}
@@ -618,12 +747,30 @@ class GPIOManager:
 			self._config_time = ""
 		self._load_config()
 		self._load_status()
+		self._boot_skip = self._timed_out_today()
 		self._initialize_pins()
+		self._sched_skip, self._sched_skip_day = self._boot_skip, _today()
+		self._boot_skip = None
+		self.load_schedule()
 		self.log("[BOOT] GPIO manager ready")
 
 	# Loads config.json (config-backup.json when it fails to parse), fills in defaults,
 	# and drops what can't apply: pins outside this chip's table, a pullup on a
 	# non-input, watched:false, and an invalid init.
+	# The script named in _TIMEOUT_NOTE if its time limit reset the board today (logged), else None;
+	# a note from another day is deleted.
+	def _timed_out_today(self):
+		try:
+			with open(_TIMEOUT_NOTE) as f:
+				n = ujson.load(f)
+		except Exception:
+			return None
+		if n.get("date") != _today():
+			_rm(_TIMEOUT_NOTE)
+			return None
+		self.log(f"[Script] {n.get('script')} timed out {n.get('date')}, board reset: boot runs skipped today")
+		return n.get("script")
+
 	def _load_config(self):
 		try:
 			with open(_CONFIG_FILE) as f:
@@ -644,11 +791,12 @@ class GPIOManager:
 		self.config.setdefault("settings",      {})
 		self.config.setdefault("sensors",       {})
 		self.config["settings"].setdefault("logs_enabled", True)
-		self.config["settings"].setdefault("log_days", _DEFAULT_LOG_DAYS)
-		try:
-			self.config["settings"]["log_days"] = max(0, min(int(self.config["settings"]["log_days"]), 30))
-		except (TypeError, ValueError):
-			self.config["settings"]["log_days"] = _DEFAULT_LOG_DAYS
+		st = self.config["settings"]
+		for k, top, d in (("log_days", 30, _DEFAULT_LOG_DAYS), ("script_timeout", 600, 20)):
+			try:
+				st[k] = max(0, min(int(st.get(k, d)), top))
+			except (TypeError, ValueError):
+				st[k] = d
 		for g in list(self.config["gpios"]):
 			if not g.isdigit() or int(g) not in GPIO_PINS:
 				del self.config["gpios"][g]
@@ -747,18 +895,28 @@ class GPIOManager:
 			self.status = {}
 
 	# Sets up every configured pin; one that fails is logged and skipped.
-	def _initialize_pins(self):
+	def _initialize_pins(self, kept=None):
 		for gpio_str, conf in list(self.pin_configs.items()):
 			try:
-				self._init_pin(gpio_str, conf)
+				self._init_pin(gpio_str, conf, (kept or {}).get(gpio_str))
 			except Exception as e:
 				self.log(f"[GPIO] Init GP{gpio_str} failed: {type(e).__name__} {repr(e)}")
 
 	# Sets up one pin per its type, init and watch settings. An output starts at
-	# init 0/1, at its saved level for init "last" or when it already was an output
-	# (was_output), else LOW. A watched input with an init fires a webhook at once
+	# init 0/1, at its saved level for init "last", at the level it had when it already
+	# was an output (kept), else logical 0. A watched input with an init fires a webhook at once
 	# when it doesn't read the expected value.
-	def _init_pin(self, gpio_str, conf, was_output=False, rebase=False):
+	# The logical level an output pin is at now (read from the pin, under its current config), or
+	# None for a pin that is not an output. A reconfig or config load keeps it.
+	def _output_level(self, gpio_str):
+		conf = self.pin_configs.get(gpio_str) or {}
+		pin  = self.pins.get(gpio_str)
+		if pin is None or conf.get("type") != "output":
+			return None
+		level = pin.value()
+		return (1 - level) if conf.get("reversed", False) else level
+
+	def _init_pin(self, gpio_str, conf, kept=None, rebase=False):
 		gpio          = int(gpio_str)
 		_validate_gpio(gpio, conf)
 		pin_type      = conf.get("type", "input")
@@ -792,11 +950,12 @@ class GPIOManager:
 				p.value(0 if reversed_flag else 1)
 			elif init == 0:
 				p.value(1 if reversed_flag else 0)
-			elif was_output and self.status.get(gpio_str) is not None:
-				last_logical = self.status.get(gpio_str)
-				p.value((1 - last_logical) if reversed_flag else last_logical)
+			elif kept is not None:
+				# Still an output: it keeps the level it had (read before the pin was set up again).
+				p.value((1 - kept) if reversed_flag else kept)
 			else:
-				p.value(0)
+				# Logical 0, as on the Pi: a raw 0 would turn a reversed (active-low) relay on at boot.
+				p.value(1 if reversed_flag else 0)
 		else:  # input
 			pullup = conf.get("pullup", "none" if gpio in INPUT_ONLY_PINS else "up")
 			pull = machine.Pin.PULL_DOWN if pullup == "down" else (None if pullup == "none" else machine.Pin.PULL_UP)
@@ -832,8 +991,8 @@ class GPIOManager:
 			if prev is None:
 				init = conf.get("init")
 				if pin_type == "output":
-					saved = self.status.get(gpio_str) if init == "last" else None
-					prev  = 0 if saved is None else saved
+					saved = self.status.get(gpio_str) if init == "last" else kept
+					prev  = 0 if saved is None else saved   # a kept level changes nothing either
 				else:
 					ref  = self.status.get(gpio_str) if init == "last" else init
 					prev = new if ref is None else ref
@@ -857,12 +1016,12 @@ class GPIOManager:
 			pass
 
 	# Debounce: one webhook per pin per _WEBHOOK_MIN_MS. An edge the debounce drops still matters to a
-	# pin script: the pin is read again once the window is over (process_scripts()).
+	# pin script and a watched pin: the pin is read again once the window is over (process_scripts()).
 	def _on_watch_trigger(self, gpio_str):
 		now  = utime.ticks_ms()
 		last = self._last_watch_ms.get(gpio_str)
 		if last is not None and utime.ticks_diff(now, last) < _WEBHOOK_MIN_MS:
-			if (self.pin_configs.get(gpio_str) or {}).get("script"):
+			if self.watches.get(gpio_str) or (self.pin_configs.get(gpio_str) or {}).get("script"):
 				self._script_recheck[gpio_str] = utime.ticks_add(now, _WEBHOOK_MIN_MS)
 			return
 		self._last_watch_ms[gpio_str] = now
@@ -898,6 +1057,9 @@ class GPIOManager:
 		mode, parts = _split_pin_script(script)
 		if (mode == "on" and new != 1) or (mode == "off" and new != 0):
 			return
+		if parts[0] == self._boot_skip:
+			self.log(f"[Script] GP{gpio_str} {parts[0]} boot run skipped")
+			return
 		if len(self._script_queue) >= _SCRIPT_QUEUE_MAX:
 			self._script_queue.pop(0)
 			self.log(f"[Script] GP{gpio_str} queue full, dropped the oldest run")
@@ -911,6 +1073,9 @@ class GPIOManager:
 			for g in list(self._script_recheck):
 				if utime.ticks_diff(now, self._script_recheck[g]) >= 0:
 					del self._script_recheck[g]
+					# A dropped edge may have left the pin at a value no event reported: send it.
+					if self.watches.get(g) and self._logical(g) != self._webhook_value.get(g):
+						self._trigger_webhook(g)
 					self._script_changed(g)
 		if not self._script_queue:
 			return
@@ -1014,7 +1179,7 @@ class GPIOManager:
 
 	# Writes 0/1, "on"/"off" or "toggle", with `reversed` applied. An unconfigured
 	# pin becomes an output; a pin configured as anything else is refused. A duration
-	# (capped by the pin's max, or max alone) reverts the pin to its previous level later.
+	# (capped by the pin's max, or max alone, on a write of 1) reverts the pin to its previous level later.
 	def write_pin(self, name_or_gpio, value, duration=None):
 		gpio = self.resolve_gpio(name_or_gpio)
 		if gpio is None:
@@ -1038,6 +1203,11 @@ class GPIOManager:
 			self._script_last[gpio] = (1 - pin.value()) if reversed_flag else pin.value()   # where the new output starts
 
 		prev = pin.value()
+		# A write while a pulse is still running keeps that pulse's restore level: the pin's level
+		# now is the pulse itself, and restoring it would leave the pin on (two quick pulses, a retry).
+		for r in self._pending_reverts:
+			if r[1] == gpio and r[2] is pin:
+				prev = r[3]
 		self._cancel_revert(gpio)
 
 		# "toggle" flips the current state; "on"/"off" are word spellings of 1/0. Any
@@ -1060,7 +1230,8 @@ class GPIOManager:
 			self._trigger_webhook(gpio)
 		self._script_changed(gpio)
 
-		max_dur   = conf.get("max")
+		# max limits only a write that leaves the pin on: a write of 0 would turn back on.
+		max_dur   = conf.get("max") if self._logical(gpio) else None
 		effective = (min(duration, max_dur) if duration is not None else max_dur) if max_dur else duration
 
 		info = self.get_pin_info(gpio)
@@ -1136,6 +1307,7 @@ class GPIOManager:
 			return {"status": "removed"}
 
 		prev_type      = (self.pin_configs.get(gpio_str) or {}).get("type")
+		kept           = self._output_level(gpio_str)
 		current        = dict(self.pin_configs.get(gpio_str, {}))
 		effective_type = update.get("type") or current.get("type")
 
@@ -1182,7 +1354,7 @@ class GPIOManager:
 		# once it is set up again (not from a reading through the old pin, which a new `reversed` can
 		# misread), so setting it never runs it for the state the pin is already in.
 		rebase = "script" in update and gpio_str in self.pins and effective_type == prev_type
-		self._init_pin(gpio_str, current, was_output=(prev_type == "output"), rebase=rebase)
+		self._init_pin(gpio_str, current, kept, rebase=rebase)
 		self.log(f"[GPIO] GP{gpio_str} configured: {update}")
 		return self.get_pin_info(gpio_str)
 
@@ -1293,6 +1465,8 @@ class GPIOManager:
 		        "os": self._os,
 		        "host": "esp32",
 		        "serial": self._serial_hex,
+		        "ram": _RAM,
+		        "flash": _FLASH,
 		        "ip": ip,
 		        "mac": self._mac,
 		        "wifi": self._ssid,
@@ -1346,6 +1520,7 @@ class GPIOManager:
 			"settings": {
 				"logs_enabled": settings.get("logs_enabled", True),
 				"log_days":     settings.get("log_days", _DEFAULT_LOG_DAYS),
+				"script_timeout": settings.get("script_timeout", 20),
 			},
 			"sensors":       self.config.get("sensors", {}),
 		}
@@ -1385,14 +1560,7 @@ class GPIOManager:
 			return {name: "script not found"}
 		try:
 			gc.collect()  # a script's own allocations need the room (a 5 KB string failed without)
-			ns = {"args": args}
-			exec(src, ns)
-			if callable(ns.get("read")):
-				val = ns["read"](*args)
-			elif "result" in ns:
-				val = ns["result"]
-			else:
-				val = None
+			val = _exec_script(src, args, script_file.split("/")[-1], self)
 		except Exception:
 			return {name: "script failed or did not produce output"}
 		if val is None:
@@ -1463,6 +1631,8 @@ class GPIOManager:
 			if st:
 				os.remove(path)
 				self.log(f"[Script] {name} removed")
+				if name == _SCHEDULE_FILE:
+					self.load_schedule()
 			return {"name": name, "status": "removed" if st else "not found"}
 		content = _as_text(body.get("content"))
 		if content is None:
@@ -1470,6 +1640,10 @@ class GPIOManager:
 		if not isinstance(content, str):
 			raise ScriptError(422, "Request body failed validation")
 		content = _join_surrogates(content)
+		if name == _SCHEDULE_FILE:
+			errors = _parse_schedule(content)[2]
+			if errors:
+				raise ScriptError(400, errors[0])
 		try:
 			os.mkdir(_SCRIPTS_DIR)
 		except OSError:
@@ -1484,7 +1658,65 @@ class GPIOManager:
 			os.rename(tmp, path)
 		size = os.stat(path)[6]
 		self.log(f"[Script] {name} written ({size} bytes)")
+		if name == _SCHEDULE_FILE:
+			self.load_schedule()
 		return {"name": name, "size": size}
+
+	# Reads schedule.txt (at start and after a /script/write of it). Each job is
+	# [when, file, args, due, on the clock]; due is in seconds by time(), which counts from start
+	# until NTP sets the clock.
+	def load_schedule(self):
+		try:
+			with open(_SCRIPTS_DIR + "/" + _SCHEDULE_FILE) as f:
+				text = f.read()
+		except OSError:
+			text = ""
+		jobs, tz, errors = _parse_schedule(text)
+		for e in errors:
+			self.log("[Schedule] skipped " + e)
+		self._sched_tz = tz or 0
+		self._sched    = [[w, f, a, None, None] for w, f, a in jobs]
+		if jobs or errors:
+			self.log(f"[Schedule] {len(jobs)} job(s) loaded")
+		if utime.localtime()[0] < 2023:
+			for w, f, a in jobs:
+				if w[0] == "at":
+					self.log(f"[Schedule] {f} waits for the clock to be set")
+
+	# From the main loop: runs the first due job, one per pass (another due job runs on the next
+	# pass). A job is lined up again at start, once NTP sets the clock and when the clock goes back.
+	def process_schedule(self):
+		if not self._sched:
+			return
+		now = utime.time() + _EPOCH
+		clock = utime.localtime()[0] >= 2023
+		for job in self._sched:
+			kind, secs = job[0]
+			due = job[3]
+			if clock != job[4] or due is None or due > now + (86400 if kind == "at" else secs):
+				job[4] = clock
+				job[3] = _schedule_next(job[0], now, self._sched_tz) if clock else (None if kind == "at" else now + secs)
+			elif now >= due:
+				job[3] = _schedule_next(job[0], now, self._sched_tz) if clock else now + secs
+				self._run_job(job)
+				return
+
+	def _run_job(self, job):
+		label = " ".join([job[1]] + job[2])
+		if job[1] == self._sched_skip and _today() == self._sched_skip_day:
+			self.log(f"[Schedule] {label} skipped: it reset the board today")
+			return
+		try:
+			r = self.run_script(job[1], {"args": job[2]})
+			out = " ".join(r["output"].split())[:100]
+			if r["exit_code"]:
+				self.log(f"[Schedule] {label} failed, exit code {r['exit_code']}" + (": " + out if out else ""))
+			else:
+				self.log(f"[Schedule] {label} → {out}" if out else f"[Schedule] {label} ran")
+		except ScriptError as e:
+			self.log(f"[Schedule] {label} skipped: {e}")
+		except Exception as e:
+			self.log(f"[Schedule] {label} failed: {type(e).__name__}")
 
 	# POST /script/run/{name}: exec'd in-process like a sensor. output is read(*args), or
 	# `result`, as text (JSON for a non-string). A script that raises (SystemExit too) gives
@@ -1508,9 +1740,7 @@ class GPIOManager:
 		code = 0
 		try:
 			gc.collect()  # a script's own allocations need the room (a 5 KB string failed without)
-			ns = {"args": args}
-			exec(src, ns)
-			val = ns["read"](*args) if callable(ns.get("read")) else ns.get("result")
+			val = _exec_script(src, args, name, self)
 		except (Exception, SystemExit) as e:
 			code, val = 1, f"{type(e).__name__}: {e}"
 		out = "" if val is None else val if isinstance(val, str) else ujson.dumps(val)
@@ -1550,6 +1780,8 @@ class GPIOManager:
 						settings["log_days"] = days
 						if days == 0:
 							self.clear_logs()
+					elif sk == "script_timeout":
+						settings[sk] = max(0, min(int(sv), 600))
 					elif sk == "logs_enabled":
 						settings[sk] = sv
 			elif k == "name":
@@ -1574,11 +1806,14 @@ class GPIOManager:
 		with open(_CONFIG_FILE, "w") as f:
 			ujson.dump(new_config, f)
 		self._config_time = self._config_stamp()
-		self._reload()
+		self._reload(keep=True)
 		return self.get_config()
 
 	# Stops every watch and re-initializes all pins from the config on flash.
-	def _reload(self):
+	# keep: /config/load keeps every output's level (read before the pins go). A plain /restart
+	# does not: it starts the pins as a boot does, like a Pi's restart.
+	def _reload(self, keep=False):
+		kept = {g: self._output_level(g) for g in self.pins} if keep else None
 		for gpio_str in list(self.watches):
 			self._clear_watch(gpio_str)
 		self.pins.clear()
@@ -1587,7 +1822,7 @@ class GPIOManager:
 		self._script_recheck.clear()
 		self._load_config()
 		self._load_status()
-		self._initialize_pins()
+		self._initialize_pins(kept)
 
 	# Adds a timestamped line to the in-memory log, unless logging is off.
 	def log(self, msg):
@@ -1637,18 +1872,22 @@ class GPIOManager:
 
 	# Queues the pin's state for every target; process_webhooks() sends it. With no
 	# target configured the event is only logged.
+	# The value is read now, when the pin changed, and sent as is, retries included. A pending retry of
+	# this pin's older event is dropped: arriving after this one, it would set a bridge back.
 	def _trigger_webhook(self, gpio_str):
 		targets = self._notify_targets()
+		value = self._webhook_value[gpio_str] = self._logical(gpio_str)
 		if targets:
+			self._webhook_queue = [e for e in self._webhook_queue if e[0] != gpio_str or not e[1]]
 			for url, api_key in targets:
-				self._webhook_queue.append((gpio_str, 0, url, api_key, utime.ticks_ms()))
+				self._webhook_queue.append((gpio_str, 0, url, api_key, utime.ticks_ms(), value))
 		else:
 			self.log("[Webhook] Not sent (no notifications.webhook configured), GPIO: " + gpio_str)
 
 	# The "Up and running" notification, sent once at boot.
 	def queue_boot_webhook(self):
 		for url, api_key in self._notify_targets():
-			self._webhook_queue.append((None, 0, url, api_key, utime.ticks_ms()))
+			self._webhook_queue.append((None, 0, url, api_key, utime.ticks_ms(), None))
 
 	# Called from the main loop: sends the first queued webhook that is due. A failed
 	# one is queued again _WEBHOOK_RETRY_MS later, up to _WEBHOOK_RETRIES times.
@@ -1658,7 +1897,7 @@ class GPIOManager:
 		now = utime.ticks_ms()
 		for i, entry in enumerate(self._webhook_queue):
 			if utime.ticks_diff(now, entry[4]) >= 0:
-				gpio_str, attempts, url, api_key, _ = self._webhook_queue.pop(i)
+				gpio_str, attempts, url, api_key, _, value = self._webhook_queue.pop(i)
 				break
 		else:
 			return
@@ -1672,14 +1911,19 @@ class GPIOManager:
 				info = self.get_pin_info(gpio_str)
 				if info:
 					payload.update(info)
+				if value is not None:
+					payload["value"] = value
+					if "level" in payload:
+						payload["level"] = 1 - value if (self.pin_configs.get(gpio_str) or {}).get("reversed") else value
 			if attempts == 0:
 				self.log(f"[Webhook] {'boot' if gpio_str is None else 'GPIO ' + gpio_str} → {url}")
 			self._webhook_sender.send(url, payload, api_key)
 		except Exception as e:
 			self.log(f"[WEBHOOK] GP{gpio_str} failed: {type(e).__name__} {repr(e)}")
-			if attempts < _WEBHOOK_RETRIES:
+			# Not retried when a newer event for this pin waits for the same target.
+			if attempts < _WEBHOOK_RETRIES and not any(e[0] == gpio_str and e[2] == url for e in self._webhook_queue):
 				self._webhook_queue.append((gpio_str, attempts + 1, url, api_key,
-				                            utime.ticks_add(utime.ticks_ms(), _WEBHOOK_RETRY_MS)))
+				                            utime.ticks_add(utime.ticks_ms(), _WEBHOOK_RETRY_MS), value))
 
 # Resets
 
@@ -2341,6 +2585,7 @@ def main():
 			manager.maybe_flush()
 			manager.process_reverts()
 			manager.process_scripts()
+			manager.process_schedule()
 			manager.process_webhooks()
 			manager._webhook_sender.maybe_expire()
 			if ntp_retry is not None and utime.ticks_diff(utime.ticks_ms(), ntp_retry) >= _NTP_RETRY_MS:
